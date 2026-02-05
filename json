@@ -1,0 +1,202 @@
+#include "lrun.h"
+#include "web_api.h"
+#include <stdlib.h>
+#include <string.h>
+
+/*************************************************************
+ * Function: process_json_recursive
+ * Purpose:  Recursively traverse a JSON buffer, filter fields
+ *           based on a dynamic whitelist, and inject default
+ *           answers into relevant user-answer fields.
+ *
+ * Parameters:
+ *   buffer          - The JSON string parameter name ("respBody")
+ *   whitelist       - Array of full JSONPaths to keep
+ *   whitelist_count - Number of paths in the whitelist
+ *   jsonPath        - Current JSONPath in recursion
+ *
+ * Key Features:
+ *   - Handles nested objects and arrays automatically
+ *   - Manages repeated field names using full JSONPath
+ *   - Auto-injects answers for text, radio, checkbox, multipleChoice
+ *************************************************************/
+void process_json_recursive(const char *buffer, const char **whitelist, int whitelist_count, const char *jsonPath)
+{
+    // Step 1: Get all keys at the current JSON path (top-level or nested)
+    lr_json_get_values("Buffer=respBody",
+                       "ValueParam=keys",
+                       "QueryString=%s.*",  // all keys under current path
+                       jsonPath,
+                       LAST);
+
+    int key_count = atoi(lr_eval_string("{keys_count}"));  // number of keys found
+
+    // Step 2: Loop through each key at this level
+    for(int i = 1; i <= key_count; i++)
+    {
+        char keyParam[50];
+        sprintf(keyParam, "{keys_%d}", i);        // parameter name returned by lr_json_get_values
+        char *key = lr_eval_string(keyParam);     // get key name
+
+        char fullPath[256];
+        // Build full JSONPath (needed to distinguish repeated fields in arrays)
+        if(strcmp(jsonPath, "$") == 0)
+            sprintf(fullPath, "$.%s", key);
+        else
+            sprintf(fullPath, "%s.%s", jsonPath, key);
+
+        // Step 3: Get the value of this key to check its type
+        lr_json_get_values("Buffer=respBody",
+                           "ValueParam=valType",
+                           "QueryString=%s",
+                           fullPath,
+                           LAST);
+        char *val = lr_eval_string("{valType}");
+
+        // Step 4: Check if this full path is in the whitelist
+        int keep = 0;
+        for(int j = 0; j < whitelist_count; j++)
+        {
+            if(strcmp(fullPath, whitelist[j]) == 0)
+            {
+                keep = 1;
+                break;
+            }
+        }
+
+        // Step 5: If not in whitelist, delete the key from JSON
+        if(!keep)
+        {
+            lr_json_delete("Buffer=respBody",
+                           "QueryString=%s",
+                           fullPath,
+                           LAST);
+        }
+        else
+        {
+            // Step 6: Auto-inject default answers for user-answer fields
+            // Fields like options[], selectedOption, selectedOptions → multipleChoice/radio/checkbox
+            if(strstr(fullPath, "options") || strstr(fullPath, "selectedOptions") || strstr(fullPath, "selectedOption"))
+            {
+                if(val[0] == '[') // if the field is an array
+                {
+                    // Get array length
+                    lr_json_get_values("Buffer=respBody",
+                                       "ValueParam=arraySize",
+                                       "QueryString=%s.length",
+                                       fullPath,
+                                       LAST);
+                    int arr_len = atoi(lr_eval_string("{arraySize}"));
+                    if(arr_len > 0)
+                    {
+                        // Pick the first element in the array as the default answer
+                        char arrPath[256];
+                        sprintf(arrPath, "%s[0]", fullPath);
+                        lr_json_set_values("Buffer=respBody",
+                                           "QueryString=%s",
+                                           "Value=AutoAnswer",  // default answer
+                                           LAST, arrPath);
+                    }
+                }
+                else // single value (e.g., radio button)
+                {
+                    lr_json_set_values("Buffer=respBody",
+                                       "QueryString=%s",
+                                       "Value=AutoAnswer",
+                                       LAST, fullPath);
+                }
+            }
+            // Text fields → auto-fill default text
+            else if(strstr(fullPath, "textAnswer"))
+            {
+                lr_json_set_values("Buffer=respBody",
+                                   "QueryString=%s",
+                                   "Value=Default Text Answer",
+                                   LAST, fullPath);
+            }
+
+            // Step 7: Recurse into nested objects or arrays
+            if(val[0] == '{' || val[0] == '[')
+            {
+                if(val[0] == '[') // array handling
+                {
+                    lr_json_get_values("Buffer=respBody",
+                                       "ValueParam=arraySize",
+                                       "QueryString=%s.length",
+                                       fullPath,
+                                       LAST);
+                    int arr_len = atoi(lr_eval_string("{arraySize}"));
+                    for(int k=0; k<arr_len; k++)
+                    {
+                        char arrPath[256];
+                        sprintf(arrPath, "%s[%d]", fullPath, k);
+                        process_json_recursive(buffer, whitelist, whitelist_count, arrPath); // recursive call
+                    }
+                }
+                else // object handling
+                {
+                    process_json_recursive(buffer, whitelist, whitelist_count, fullPath);
+                }
+            }
+        }
+    }
+}
+
+/*************************************************************
+ * Main Action function
+ *************************************************************/
+Action()
+{
+    // --- Step 1: Capture full JSON response from API ---
+    web_reg_save_param_json(
+        "ParamName=respBody",
+        "QueryString=$",  // capture entire JSON
+        LAST
+    );
+
+    web_url("GetQuestion",
+        "URL=https://example.com/getQuestion",
+        "TargetFrame=",
+        "Resource=0",
+        LAST);
+
+    lr_output_message("Original JSON: %s", lr_eval_string("{respBody}"));
+
+    // --- Step 2: Build dynamic whitelist from top-level keys ---
+    lr_json_get_values("Buffer=respBody",
+                       "ValueParam=allKeys",
+                       "QueryString=$.*",
+                       LAST);
+
+    int key_count = atoi(lr_eval_string("{allKeys_count}"));
+    const char *whitelist[500]; // dynamic array for whitelist
+    int whitelist_count = 0;
+
+    for(int i = 1; i <= key_count; i++)
+    {
+        char keyParam[50];
+        sprintf(keyParam, "{allKeys_%d}", i);
+        char *key = lr_eval_string(keyParam);
+
+        char fullPath[256];
+        sprintf(fullPath, "$.%s", key);
+
+        whitelist[whitelist_count++] = strdup(fullPath); // store full path dynamically
+    }
+
+    // --- Step 3: Recursively filter JSON and auto-inject answers ---
+    process_json_recursive("respBody", whitelist, whitelist_count, "$");
+
+    lr_output_message("Filtered + Auto-Answered JSON: %s", lr_eval_string("{respBody}"));
+
+    // --- Step 4: Send filtered JSON to next API request ---
+    web_custom_request("SubmitAnswer",
+        "URL=https://example.com/submitAnswer",
+        "Method=POST",
+        "RecContentType=application/json",
+        "Body={respBody}",
+        LAST);
+
+    return 0;
+}
+  
